@@ -8,7 +8,7 @@ namespace App\Support;
 final class PendingBackup
 {
     /**
-     * @param  array<int, array{original: string, backup: string}>  $files  original relative path => backup path relative to storage root
+     * @param  array<int, array{original: string, backup: string, exists?: bool, sha256?: string|null}>  $files  original relative path => backup path relative to storage root
      */
     public function __construct(
         public readonly string $id,
@@ -16,6 +16,7 @@ final class PendingBackup
         public readonly string $directory,
         public readonly int $createdAt,
         public readonly array $files,
+        public readonly string $state = 'legacy',
     ) {}
 
     public function metaPath(): string

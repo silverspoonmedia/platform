@@ -72,10 +72,18 @@ class KernelConsoleCommandsTest extends PackageTestCase
                 "[{$name}] lives at [{$file}], outside the kernel's Console/Commands tree — the host must not carry the only copy.",
             );
 
-            $this->assertStringContainsString(
-                DIRECTORY_SEPARATOR.'packages'.DIRECTORY_SEPARATOR.'platform'.DIRECTORY_SEPARATOR,
-                $file,
-                "[{$name}] resolves out of the host's app/Console — a consumer install has no such file.",
+            // The file must sit under this package's own root, whatever the
+            // checkout layout is (standalone `src/` here, `packages/platform/`
+            // inside the monolith). Anything outside it is the host's copy.
+            // __DIR__ is tests/Identity/Unit/Console: four levels up is the package root.
+            $packageRoot = realpath(dirname(__DIR__, 4));
+
+            $this->assertIsString($packageRoot);
+            $this->assertFileExists($packageRoot.DIRECTORY_SEPARATOR.'composer.json', 'Package root must hold composer.json.');
+            $this->assertStringStartsWith(
+                $packageRoot.DIRECTORY_SEPARATOR,
+                realpath($file),
+                "[{$name}] resolves out of the platform package — a consumer install has no such file.",
             );
         }
     }

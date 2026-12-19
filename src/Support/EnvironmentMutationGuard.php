@@ -5,51 +5,48 @@ namespace App\Support;
 use RuntimeException;
 use Throwable;
 
-/**
- * Wraps env mutations in backup → mutate → commit/rollback.
- */
 class EnvironmentMutationGuard
 {
-    public function __construct(
-        private readonly EnvironmentBackupManager $backups,
-    ) {}
+    public function __construct(private readonly EnvironmentBackupManager $backups) {}
 
-    /**
-     * @param  array<string, string>  $backupPaths  absolute path => relative label (e.g. ".env")
-     */
-    public function run(
-        string $operation,
-        callable $mutate,
-        array $backupPaths,
-        bool $forcePastBackup = false,
-    ): mixed {
-        if ($this->backups->hasPending() && ! $forcePastBackup) {
-            $pending = $this->backups->latestPending();
+    public function locked(callable $callback): mixed
+    {
+        return $this->backups->locked($callback);
+    }
 
-            throw new RuntimeException(
-                'A pending env backup exists ['.$pending->id.']. '
-                .'Run `php artisan env:restore` or `php artisan env:restore --discard` before continuing.',
-            );
+    public function checkPending(bool $forcePastBackup = false): void
+    {
+        foreach ($this->backups->listPending() as $pending) {
+            if (! $forcePastBackup || $pending->state !== 'manual') {
+                throw new RuntimeException('A pending env backup exists ['.$pending->id.']. Review env:restore --list before continuing.');
+            }
         }
+    }
 
-        if ($backupPaths === []) {
-            return $mutate();
-        }
+    /** @param array<string,string> $backupPaths */
+    public function run(string $operation, callable $mutate, array $backupPaths, bool $forcePastBackup = false, bool $retain = false): mixed
+    {
+        return $this->locked(function () use ($operation, $mutate, $backupPaths, $forcePastBackup, $retain): mixed {
+            $this->checkPending($forcePastBackup);
+            $pending = $this->backups->createPending($operation, $backupPaths, true);
+            try {
+                $result = $mutate();
+                EnvironmentFile::verify();
+                if ($retain) {
+                    $this->backups->mark($pending, 'retained');
+                } else {
+                    $this->backups->commit($pending);
+                }
 
-        $pending = $this->backups->createPending($operation, $backupPaths);
-
-        try {
-            $result = $mutate();
-            $this->backups->commit($pending);
-
-            return $result;
-        } catch (Throwable $exception) {
-            $this->backups->rollback($pending);
-
-            throw new RuntimeException(
-                $exception->getMessage().' Env files were rolled back. Backup kept at: '.$pending->directory,
-                previous: $exception,
-            );
-        }
+                return $result;
+            } catch (Throwable $failure) {
+                try {
+                    $this->backups->rollback($pending);
+                } catch (Throwable) {
+                    throw new RuntimeException('Environment rollback incomplete. Backup retained; reconcile before continuing.');
+                }
+                throw new RuntimeException('Environment operation failed. Env files were rolled back. Backup kept for review.');
+            }
+        });
     }
 }

@@ -2,142 +2,138 @@
 
 namespace App\Support;
 
-use Illuminate\Support\Facades\File;
-use InvalidArgumentException;
 use RuntimeException;
 
-/**
- * Reorders and reformats `.env` using the active profile template layout while preserving values.
- */
 class EnvironmentCurator
 {
-    private const ORPHAN_SECTION = '# --- Extra keys (not in template) ---';
+    public const SNAPSHOT_CONFLICT = 'Snapshot differs from active environment. Review before using --sync-snapshot --replace-snapshot.';
+
+    public const UNSAFE_LAYOUT = 'Layout would change variable dependencies or values. Retry without --layout.';
 
     public function __construct(
         private readonly EnvironmentProfileManager $profiles,
         private readonly EnvironmentMutationGuard $guard,
     ) {}
 
-    /**
-     * @return array{changed: bool, added_keys: array<int, string>, orphan_keys: array<int, string>, lines_before: int, lines_after: int}
-     */
-    public function curate(bool $dryRun = false, bool $syncSnapshot = false, bool $forcePastBackup = false): array
-    {
-        $profile = $this->profiles->activeProfile();
+    /** @return array{changed:bool,snapshot_changed:bool,added_keys:list<string>,orphan_keys:list<string>,added_lines:array<string,int>,orphan_lines:array<string,int>,lines_before:int,lines_after:int} */
+    public function curate(
+        bool $dryRun = false,
+        bool $syncSnapshot = false,
+        bool $forcePastBackup = false,
+        bool $layout = false,
+        bool $replaceSnapshot = false,
+    ): array {
+        return $this->guard->locked(function () use ($dryRun, $syncSnapshot, $forcePastBackup, $layout, $replaceSnapshot): array {
+            if ($replaceSnapshot && ! $syncSnapshot) {
+                throw new RuntimeException('--replace-snapshot requires --sync-snapshot.');
+            }
+            $this->guard->checkPending($forcePastBackup);
+            $profile = $this->profiles->activeProfile() ?? throw new RuntimeException('Cannot determine active profile.');
+            $envPath = $this->profiles->envPath();
+            $before = EnvironmentFile::read($envPath);
+            $template = EnvironmentFile::read($this->profiles->templatePath($profile));
+            $after = $this->buildCuratedContents($template, $before, $layout);
+            $existing = EnvironmentDocument::inspect($before)['values'];
+            $defaults = EnvironmentDocument::parse($template);
+            $changes = [];
+            if ($after !== $before) {
+                $changes[$envPath] = '.env';
+            }
 
-        if ($profile === null) {
-            throw new InvalidArgumentException(
-                'Cannot determine active profile. Set `.env.profile` or ensure APP_ENV is local, staging, or production.',
-            );
-        }
-
-        $templatePath = $this->profiles->templatePath($profile);
-        $envPath = $this->profiles->envPath();
-
-        if (! File::exists($envPath)) {
-            throw new RuntimeException('Active .env not found.');
-        }
-
-        if (! File::exists($templatePath)) {
-            throw new RuntimeException("Profile template not found for [{$profile}].");
-        }
-
-        $before = File::get($envPath);
-        $curated = $this->buildCuratedContents(
-            File::get($templatePath),
-            $before,
-        );
-
-        $currentValues = EnvironmentTemplateParser::parseUniqueAssignments($before);
-        $templateKeys = array_keys(EnvironmentTemplateParser::parseUniqueAssignments(File::get($templatePath)));
-        $addedKeys = array_values(array_diff($templateKeys, array_keys($currentValues)));
-        $orphanKeys = array_values(array_diff(array_keys($currentValues), $templateKeys));
-        sort($orphanKeys);
-
-        $result = [
-            'changed' => $curated !== rtrim($before).PHP_EOL && $curated !== $before,
-            'added_keys' => $addedKeys,
-            'orphan_keys' => $orphanKeys,
-            'lines_before' => substr_count($before, PHP_EOL) + (str_ends_with($before, PHP_EOL) ? 0 : 1),
-            'lines_after' => substr_count($curated, PHP_EOL) + (str_ends_with($curated, PHP_EOL) ? 0 : 1),
-        ];
-
-        if ($dryRun) {
-            return $result;
-        }
-
-        if (! $result['changed'] && ! $syncSnapshot) {
-            return $result;
-        }
-
-        $backupPaths = [$envPath => '.env'];
-
-        if ($syncSnapshot && $this->profiles->snapshotExists($profile)) {
-            $backupPaths[$this->profiles->profilePath($profile)] = '.env.'.$profile;
-        }
-
-        $this->guard->run(
-            'env:curate',
-            function () use ($curated, $envPath, $syncSnapshot, $profile): void {
-                File::put($envPath, $curated);
-
-                if ($syncSnapshot) {
-                    File::copy($envPath, $this->profiles->profilePath($profile));
+            $snapshotChanged = false;
+            if ($syncSnapshot) {
+                $path = $this->profiles->profilePath($profile);
+                $snapshot = EnvironmentFile::observe($path);
+                if ($snapshot !== null && $snapshot !== $before && $snapshot !== $after && ! $replaceSnapshot) {
+                    throw new RuntimeException(self::SNAPSHOT_CONFLICT);
                 }
-            },
-            $backupPaths,
-            $forcePastBackup,
-        );
+                if ($snapshot !== $after) {
+                    $changes[$path] = '.env.'.$profile;
+                    $snapshotChanged = true;
+                }
+            }
 
-        return $result;
+            if (! $dryRun && $changes !== []) {
+                $this->guard->run('env:curate', static function () use ($changes, $after): void {
+                    foreach (array_keys($changes) as $path) {
+                        EnvironmentFile::write($path, $after);
+                    }
+                }, $changes, $forcePastBackup);
+            }
+
+            $addedKeys = array_keys(array_diff_key($defaults, $existing));
+            $orphanKeys = array_keys(array_diff_key($existing, $defaults));
+            $afterDocument = $after === $before ? EnvironmentDocument::inspect($before) : EnvironmentDocument::inspect($after);
+            $addedLines = [];
+            foreach ($addedKeys as $key) {
+                $addedLines[$key] = self::lineAt($after, $afterDocument['records'][$key]['offset']);
+            }
+            $orphanLines = [];
+            foreach ($orphanKeys as $key) {
+                $bytes = isset($afterDocument['records'][$key]) ? $after : $before;
+                $offset = isset($afterDocument['records'][$key]) ? $afterDocument['records'][$key]['offset'] : EnvironmentDocument::inspect($before)['records'][$key]['offset'];
+                $orphanLines[$key] = self::lineAt($bytes, $offset);
+            }
+
+            return [
+                'changed' => $after !== $before,
+                'snapshot_changed' => $snapshotChanged,
+                'added_keys' => $addedKeys,
+                'orphan_keys' => $orphanKeys,
+                'added_lines' => $addedLines,
+                'orphan_lines' => $orphanLines,
+                'lines_before' => self::lines($before),
+                'lines_after' => self::lines($after),
+            ];
+        });
     }
 
-    public function buildCuratedContents(string $templateContents, string $envContents): string
+    public function buildCuratedContents(#[\SensitiveParameter] string $templateContents, #[\SensitiveParameter] string $envContents, bool $layout = false): string
     {
-        $values = EnvironmentTemplateParser::parseUniqueAssignments($envContents);
-        $templateKeys = [];
-        $lines = [];
-
-        foreach (preg_split('/\R/', $templateContents) as $line) {
-            $parsed = $this->parseAssignmentLine($line);
-
-            if ($parsed !== null) {
-                $templateKeys[$parsed['name']] = true;
-                $rawValue = $values[$parsed['name']] ?? $parsed['raw_value'];
-                $lines[] = $parsed['name'].'='.EnvironmentVariableCatalog::formatRawValue(
-                    EnvironmentVariableCatalog::type($parsed['name']),
-                    $rawValue,
-                );
-
-                continue;
+        $template = EnvironmentDocument::inspect($templateContents);
+        $current = EnvironmentDocument::inspect($envContents);
+        $eol = $current['eol'];
+        $output = $envContents;
+        foreach (array_diff_key($template['records'], $current['records']) as $record) {
+            if ($output !== $current['bom'] && ! str_ends_with($output, "\n")) {
+                $output .= $eol;
             }
-
-            $lines[] = rtrim($line, "\r\n");
+            $output .= $record['assignment'].$eol;
+        }
+        $additive = EnvironmentDocument::inspect($output);
+        if (array_intersect_key($additive['values'], $current['values']) !== $current['values']
+            || array_keys($additive['values']) !== array_keys($current['values'] + $template['values'])) {
+            throw new RuntimeException('Cannot safely add template assignments.');
+        }
+        if (! $layout) {
+            return $output;
         }
 
-        $orphans = array_diff(array_keys($values), array_keys($templateKeys));
-        sort($orphans);
-
-        if ($orphans !== []) {
-            if ($lines !== [] && end($lines) !== '') {
-                $lines[] = '';
-            }
-
-            $lines[] = self::ORPHAN_SECTION;
-            $lines[] = '# Keys present in .env but not in the profile template.';
-
-            foreach ($orphans as $key) {
-                $lines[] = $key.'='.EnvironmentVariableCatalog::formatRawValue(
-                    EnvironmentVariableCatalog::type($key),
-                    $values[$key],
-                );
-            }
+        // Move whole records (including local notes), never regenerate a value.
+        $records = $additive['records'];
+        $order = $template['records'] + $records;
+        if (array_keys($order) === array_keys($records)) {
+            return $output;
         }
-
-        $output = implode(PHP_EOL, $lines);
-
-        if ($output !== '' && ! str_ends_with($output, PHP_EOL)) {
-            $output .= PHP_EOL;
+        $output = $additive['bom'];
+        $seen = [];
+        $expected = [];
+        foreach ($order as $key => $_) {
+            $record = $records[$key];
+            // Even when effective strings happen to match, do not invert a reference.
+            preg_match_all('/\$\{([^}]+)\}/', $record['raw'], $references);
+            foreach ($references[1] as $name) {
+                if (isset($records[$name]) && ($records[$name]['offset'] < $record['offset']) !== isset($seen[$name])) {
+                    throw new RuntimeException(self::UNSAFE_LAYOUT);
+                }
+            }
+            $seen[$key] = true;
+            $expected[$key] = $additive['values'][$key];
+            $output .= $record['notes'].$record['assignment'].($record['end'] ?: $eol);
+        }
+        $output .= $additive['tail'];
+        if (EnvironmentDocument::parse($output) !== $expected) {
+            throw new RuntimeException(self::UNSAFE_LAYOUT);
         }
 
         return $output;
@@ -145,29 +141,16 @@ class EnvironmentCurator
 
     public function diffSummary(string $before, string $after): string
     {
-        $beforeLines = explode("\n", str_replace("\r\n", "\n", $before));
-        $afterLines = explode("\n", str_replace("\r\n", "\n", $after));
-
-        return sprintf(
-            'Lines: %d → %d',
-            count($beforeLines),
-            count($afterLines),
-        );
+        return sprintf('Lines: %d → %d', self::lines($before), self::lines($after));
     }
 
-    /**
-     * @return array{name: string, raw_value: string}|null
-     */
-    private function parseAssignmentLine(string $line): ?array
+    private static function lines(string $bytes): int
     {
-        $trimmed = trim($line);
+        return substr_count($bytes, "\n") + ($bytes === '' || str_ends_with($bytes, "\n") ? 0 : 1);
+    }
 
-        if ($trimmed === '' || str_starts_with($trimmed, '#')) {
-            return null;
-        }
-
-        $parsed = EnvironmentTemplateParser::parseAssignments($trimmed);
-
-        return $parsed[0] ?? null;
+    private static function lineAt(#[\SensitiveParameter] string $bytes, int $offset): int
+    {
+        return substr_count(substr($bytes, 0, $offset), "\n") + 1;
     }
 }

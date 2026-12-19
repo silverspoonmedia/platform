@@ -3,165 +3,116 @@
 namespace App\Support;
 
 use Illuminate\Encryption\Encrypter;
-use Illuminate\Support\Facades\File;
 use RuntimeException;
 
-/**
- * Reads and writes APP_KEY / APP_PREVIOUS_KEYS in .env files using a stable
- * anchor line (APP_PREVIOUS_KEYS) so key generation works regardless of
- * config('app.key') vs on-disk mismatch or quoted values.
- */
+/** Callers hold the environment mutation lock across reads and writes. */
 class EnvironmentKeyWriter
 {
     public function readAppKey(string $envPath): ?string
     {
-        $value = $this->readEnvValue($envPath, 'APP_KEY');
+        $value = EnvironmentDocument::parse(EnvironmentFile::read($envPath))['APP_KEY'] ?? '';
 
         return $value === '' ? null : $value;
     }
 
-    /**
-     * @return array<int, string>
-     */
+    /** @return list<string> */
     public function readPreviousKeys(string $envPath): array
     {
-        $raw = $this->readEnvValue($envPath, 'APP_PREVIOUS_KEYS');
+        $values = EnvironmentDocument::parse(EnvironmentFile::read($envPath));
 
-        if ($raw === '') {
-            return [];
-        }
+        return $this->previousKeys($values['APP_PREVIOUS_KEYS'] ?? '');
+    }
 
-        return array_values(array_filter(array_map(
-            fn (string $key): string => trim($key, " \t\n\r\0\x0B\"'"),
-            explode(',', $raw),
-        )));
+    /** @return list<string> */
+    private function previousKeys(string $raw): array
+    {
+        return array_values(array_unique(array_filter(explode(',', $raw), static fn (string $key): bool => $key !== '')));
     }
 
     public function ensureAnchorPresent(string $envPath): void
     {
-        $contents = File::get($envPath);
-
-        if (preg_match('/^APP_PREVIOUS_KEYS=/m', $contents)) {
+        $bytes = EnvironmentFile::read($envPath);
+        if (isset(EnvironmentDocument::inspect($bytes)['records']['APP_PREVIOUS_KEYS'])) {
             return;
         }
 
-        $updated = preg_replace(
-            '/^(APP_KEY=.*)$/m',
-            "$1\nAPP_PREVIOUS_KEYS=\"\"",
-            $contents,
-            count: $count,
-        );
-
-        if ($count === 0) {
-            throw new RuntimeException('APP_KEY line not found in environment file.');
-        }
-
-        File::put($envPath, $updated);
+        $updated = $this->insertLineAfter($bytes, 'APP_KEY', 'APP_PREVIOUS_KEYS=""');
+        EnvironmentDocument::parse($updated);
+        EnvironmentFile::write($envPath, $updated);
     }
 
     public function writeAppKey(string $envPath, ?string $rotateFrom = null, ?string $cipher = null): string
     {
-        $this->ensureAnchorPresent($envPath);
+        $bytes = EnvironmentFile::read($envPath);
+        $values = EnvironmentDocument::parse($bytes);
+        $current = $values['APP_KEY'] ?? throw new RuntimeException('APP_KEY line not found in environment file.');
+        if ($current !== ($rotateFrom ?? '') || str_contains($current, ',')) {
+            throw new RuntimeException('Cannot safely rotate APP_KEY.');
+        }
 
         $cipher ??= (string) config('app.cipher', 'AES-256-CBC');
         $newKey = 'base64:'.base64_encode(Encrypter::generateKey($cipher));
-
-        $contents = File::get($envPath);
-        $previousKeys = $this->readPreviousKeys($envPath);
-
-        if ($rotateFrom !== null && $rotateFrom !== '') {
-            $previousKeys = $this->appendPreviousKey($previousKeys, $rotateFrom);
+        $updated = EnvironmentDocument::replace($bytes, 'APP_KEY', $this->quote($newKey));
+        $values['APP_KEY'] = $newKey;
+        if ($current !== '' && ! isset($values['APP_PREVIOUS_KEYS'])) {
+            $updated = $this->insertLineAfter($updated, 'APP_KEY', 'APP_PREVIOUS_KEYS=""');
+            $values['APP_PREVIOUS_KEYS'] = '';
         }
-
-        $previousKeysValue = $this->formatPreviousKeysValue($previousKeys);
-
-        $updated = preg_replace(
-            '/^APP_KEY=.*\R^APP_PREVIOUS_KEYS=.*$/m',
-            'APP_KEY="'.$newKey."\"\nAPP_PREVIOUS_KEYS=\"{$previousKeysValue}\"",
-            $contents,
-            count: $count,
-        );
-
-        if ($count === 0) {
-            throw new RuntimeException(
-                'Could not update APP_KEY — ensure APP_PREVIOUS_KEYS follows APP_KEY on the next line.',
-            );
+        if ($current !== '' || isset($values['APP_PREVIOUS_KEYS'])) {
+            $history = $this->previousKeys($values['APP_PREVIOUS_KEYS']);
+            if ($current !== '' && ! in_array($current, $history, true)) {
+                $history[] = $current;
+            }
+            $values['APP_PREVIOUS_KEYS'] = implode(',', $history);
+            $updated = EnvironmentDocument::replace($updated, 'APP_PREVIOUS_KEYS', $this->quote($values['APP_PREVIOUS_KEYS']));
         }
-
-        File::put($envPath, $updated);
+        $this->writeVerified($envPath, $updated, $values);
 
         return $newKey;
     }
 
-    /**
-     * @param  array<int, string>  $previousKeys
-     * @return array<int, string>
-     */
-    private function appendPreviousKey(array $previousKeys, string $key): array
+    private function insertLineAfter(#[\SensitiveParameter] string $bytes, string $anchor, string $line): string
     {
-        if (in_array($key, $previousKeys, true)) {
-            return $previousKeys;
-        }
+        $document = EnvironmentDocument::inspect($bytes);
+        $record = $document['records'][$anchor] ?? throw new RuntimeException($anchor.' line not found in environment file.');
+        $endOfValue = $record['offset'] + strlen($record['raw']);
+        $offset = $endOfValue + strcspn($bytes, "\r\n", $endOfValue);
+        $updated = substr_replace($bytes, $document['eol'].$line, $offset, 0);
+        EnvironmentDocument::parse($updated);
 
-        $previousKeys[] = $key;
-
-        return $previousKeys;
-    }
-
-    /**
-     * @param  array<int, string>  $previousKeys
-     */
-    private function formatPreviousKeysValue(array $previousKeys): string
-    {
-        return implode(',', $previousKeys);
-    }
-
-    private function readEnvValue(string $envPath, string $name): string
-    {
-        $contents = File::get($envPath);
-
-        if (! preg_match('/^'.preg_quote($name, '/').'=(.*)$/m', $contents, $matches)) {
-            return '';
-        }
-
-        return trim($matches[1], " \t\n\r\0\x0B\"'");
+        return $updated;
     }
 
     public function writeValueIfEmpty(string $envPath, string $name, string $value): bool
     {
-        if ($this->readEnvValue($envPath, $name) !== '') {
+        $bytes = EnvironmentFile::read($envPath);
+        $values = EnvironmentDocument::parse($bytes);
+        if (($values[$name] ?? '') !== '') {
             return false;
         }
 
-        $formattedValue = '"'.$this->escapeQuotedValue($value).'"';
-        $contents = File::get($envPath);
-
-        if (preg_match('/^'.preg_quote($name, '/').'=.*$/m', $contents)) {
-            $updated = preg_replace(
-                '/^'.preg_quote($name, '/').'=.*$/m',
-                $name.'='.$formattedValue,
-                $contents,
-            );
-        } else {
-            $updated = rtrim($contents).PHP_EOL.$name.'='.$formattedValue.PHP_EOL;
-        }
-
-        File::put($envPath, $updated);
+        $values[$name] = $value;
+        $this->writeVerified($envPath, EnvironmentDocument::replace($bytes, $name, $this->quote($value)), $values);
 
         return true;
     }
 
     public function writeBlindIndexPepperIfEmpty(string $envPath): bool
     {
-        return $this->writeValueIfEmpty(
-            $envPath,
-            'ENCRYPTION_BLIND_INDEX_PEPPER',
-            bin2hex(random_bytes(32)),
-        );
+        return $this->writeValueIfEmpty($envPath, 'ENCRYPTION_BLIND_INDEX_PEPPER', bin2hex(random_bytes(32)));
     }
 
-    private function escapeQuotedValue(string $value): string
+    private function quote(string $value): string
     {
-        return str_replace(['\\', '"'], ['\\\\', '\\"'], $value);
+        return '"'.addcslashes($value, '\\"$').'"';
+    }
+
+    /** @param array<string, string> $expected */
+    private function writeVerified(string $path, string $bytes, array $expected): void
+    {
+        if (EnvironmentDocument::parse($bytes) !== $expected) {
+            throw new RuntimeException('Environment update would change unexpected values.');
+        }
+        EnvironmentFile::write($path, $bytes);
     }
 }
