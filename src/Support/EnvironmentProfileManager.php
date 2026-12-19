@@ -2,25 +2,13 @@
 
 namespace App\Support;
 
-use Illuminate\Support\Facades\File;
 use InvalidArgumentException;
 use RuntimeException;
 
-/**
- * Manages per-profile .env snapshots (.env.local, .env.staging, .env.production)
- * and the active profile marker (.env.profile). Laravel only reads `.env`.
- */
+/** Manages the active .env, profile snapshots and .env.profile marker. */
 class EnvironmentProfileManager
 {
-    /** @var array<int, string> */
     private const PROFILES = ['local', 'staging', 'production'];
-
-    /** @var array<string, string> */
-    private const TEMPLATES = [
-        'local' => '.env.local.example',
-        'staging' => '.env.staging.example',
-        'production' => '.env.production.example',
-    ];
 
     public function __construct(
         private readonly EnvironmentKeyWriter $keyWriter,
@@ -28,9 +16,7 @@ class EnvironmentProfileManager
         private readonly ?string $basePath = null,
     ) {}
 
-    /**
-     * @return array<int, string>
-     */
+    /** @return list<string> */
     public function profiles(): array
     {
         return self::PROFILES;
@@ -44,9 +30,7 @@ class EnvironmentProfileManager
     public function assertValidProfile(string $profile): void
     {
         if (! $this->isValidProfile($profile)) {
-            throw new InvalidArgumentException(
-                "Invalid profile [{$profile}]. Choose: ".implode(', ', self::PROFILES).'.',
-            );
+            throw new InvalidArgumentException('Invalid profile. Choose: '.implode(', ', self::PROFILES).'.');
         }
     }
 
@@ -69,271 +53,230 @@ class EnvironmentProfileManager
 
     public function templatePath(string $profile): string
     {
-        $this->assertValidProfile($profile);
-
-        return $this->resolvePath(self::TEMPLATES[$profile]);
+        return $this->profilePath($profile).'.example';
     }
 
     public function activeProfile(): ?string
     {
-        if (File::exists($this->markerPath())) {
-            $profile = trim(File::get($this->markerPath()));
+        return $this->guard->locked(fn () => $this->activeState()[0]);
+    }
 
-            if ($this->isValidProfile($profile)) {
-                return $profile;
+    /** @return array{profile: ?string, present: bool} */
+    public function activeStatus(): array
+    {
+        return $this->guard->locked(function (): array {
+            [$profile, $active] = $this->activeState();
+
+            return ['profile' => $profile, 'present' => $active !== null];
+        });
+    }
+
+    /** @return array{?string, ?string} Profile and active bytes (a marker alone is not a snapshot). */
+    private function activeState(): array
+    {
+        $marker = EnvironmentFile::observe($this->markerPath());
+        if ($marker !== null) {
+            $marker = trim($marker, " \t\r\n");
+            if (! $this->isValidProfile($marker)) {
+                throw new RuntimeException('Invalid environment profile marker.');
             }
         }
 
-        return $this->inferProfileFromEnv();
+        $active = EnvironmentFile::observe($this->envPath());
+
+        return [$active === null ? $marker : $this->validateDocument($active, $marker), $active];
+    }
+
+    private function validateDocument(#[\SensitiveParameter] string $bytes, ?string $expected): string
+    {
+        $profile = EnvironmentDocument::parse($bytes)['APP_ENV'] ?? '';
+        if (! $this->isValidProfile($profile) || ($expected !== null && $profile !== $expected)) {
+            throw new RuntimeException('Missing, invalid or conflicting APP_ENV.');
+        }
+
+        return $profile;
+    }
+
+    private function snapshot(string $profile): ?string
+    {
+        $bytes = EnvironmentFile::observe($this->profilePath($profile));
+        if ($bytes !== null) {
+            $this->validateDocument($bytes, $profile);
+        }
+
+        return $bytes;
+    }
+
+    private function template(string $profile): string
+    {
+        $bytes = EnvironmentFile::read($this->templatePath($profile));
+        $this->validateDocument($bytes, $profile);
+
+        return $bytes;
     }
 
     public function setActiveProfile(string $profile): void
     {
         $this->assertValidProfile($profile);
-        File::put($this->markerPath(), $profile.PHP_EOL);
+        $this->guard->locked(function () use ($profile): void {
+            [$current, $active] = $this->activeState();
+            if ($active !== null && $current !== $profile) {
+                throw new RuntimeException('Profile conflicts with active APP_ENV.');
+            }
+            $expected = $profile.PHP_EOL;
+            if (EnvironmentFile::observe($this->markerPath()) === $expected) {
+                return;
+            }
+            $this->guard->run(
+                'env:profile',
+                fn () => EnvironmentFile::write($this->markerPath(), $expected),
+                [$this->markerPath() => '.env.profile'],
+            );
+        });
     }
 
     public function snapshotExists(string $profile): bool
     {
-        return File::exists($this->profilePath($profile));
+        return $this->guard->locked(fn () => $this->snapshot($profile) !== null);
     }
 
     public function saveSnapshot(string $profile, ?string $sourcePath = null): void
     {
         $this->assertValidProfile($profile);
-
-        $sourcePath ??= $this->envPath();
-
-        if (! File::exists($sourcePath)) {
-            throw new RuntimeException("Cannot save snapshot — source file not found: {$sourcePath}");
-        }
-
-        File::copy($sourcePath, $this->profilePath($profile));
+        $this->guard->locked(function () use ($profile, $sourcePath): void {
+            $this->activeState();
+            $bytes = EnvironmentFile::read($sourcePath ?? $this->envPath());
+            $this->validateDocument($bytes, $profile);
+            $this->snapshot($profile);
+            $this->guard->run(
+                'env:snapshot',
+                fn () => EnvironmentFile::write($this->profilePath($profile), $bytes),
+                [$this->profilePath($profile) => '.env.'.$profile],
+            );
+        });
     }
 
     public function bootstrapProfile(string $profile): void
     {
-        $this->assertValidProfile($profile);
-
-        $templatePath = $this->templatePath($profile);
-
-        if (! File::exists($templatePath)) {
-            throw new RuntimeException('Profile template not found: '.self::TEMPLATES[$profile]);
-        }
-
-        File::copy($templatePath, $this->profilePath($profile));
-        File::copy($this->profilePath($profile), $this->envPath());
-        $this->generateSecrets($this->envPath());
-        $this->saveSnapshot($profile);
+        $this->installFromTemplate($profile);
     }
 
-    /**
-     * @return array<int, string> Non-fatal warnings (e.g. APP_KEY generation failed).
-     */
-    public function installFromTemplate(string $profile, bool $forcePastBackup = false): array
+    /** @return list<string> */
+    public function installFromTemplate(string $profile, bool $forcePastBackup = false, bool $force = false): array
     {
         $this->assertValidProfile($profile);
 
-        return $this->guard->run(
-            'env:install',
-            fn (): array => $this->performInstallFromTemplate($profile),
-            $this->installBackupPaths($profile),
-            $forcePastBackup,
-        );
+        return $this->guard->locked(function () use ($profile, $forcePastBackup, $force): array {
+            [$current, $active] = $this->activeState();
+            $snapshot = $this->snapshot($profile);
+            $destructive = $active !== null || $snapshot !== null || $current !== null;
+            if ($destructive && ! $force) {
+                throw new RuntimeException('Environment already exists. Use --force to reset it.');
+            }
+            $template = $this->template($profile);
+
+            return $this->guard->run(
+                'env:install',
+                function () use ($profile, $template): array {
+                    $this->activateBytes($profile, $template, true);
+
+                    return [];
+                },
+                $this->backupPaths($profile),
+                $forcePastBackup,
+                retain: $force && $destructive,
+            );
+        });
     }
 
     public function activateProfile(string $profile, bool $forcePastBackup = false): EnvironmentSwitchResult
     {
         $this->assertValidProfile($profile);
 
-        $current = $this->activeProfile();
+        return $this->guard->locked(function () use ($profile, $forcePastBackup): EnvironmentSwitchResult {
+            [$current, $active] = $this->activeState();
+            $previous = $active === null ? null : $current;
+            $target = $this->snapshot($profile);
+            if ($previous === $profile && $target !== null) {
+                return new EnvironmentSwitchResult($previous, $profile, bootstrapped: false, skipped: true);
+            }
+            if ($previous !== null && $previous !== $profile) {
+                $this->snapshot($previous);
+            }
+            $bootstrap = $previous !== $profile && $target === null;
+            if ($bootstrap) {
+                $target = $this->template($profile);
+            }
 
-        if ($current === $profile && File::exists($this->envPath()) && $this->snapshotExists($profile)) {
-            return new EnvironmentSwitchResult(
-                previousProfile: $current,
-                activatedProfile: $profile,
-                bootstrapped: false,
-                skipped: true,
+            return $this->guard->run(
+                'env:switch',
+                function () use ($previous, $active, $profile, $target, $bootstrap): EnvironmentSwitchResult {
+                    if ($previous !== null) {
+                        EnvironmentFile::write($this->profilePath($previous), $active);
+                    }
+                    if ($previous === $profile) {
+                        // Only the snapshot was missing. Keep the active secrets intact.
+                        EnvironmentFile::write($this->markerPath(), $profile.PHP_EOL);
+                    } else {
+                        $this->activateBytes($profile, $target, $bootstrap);
+                    }
+
+                    return new EnvironmentSwitchResult($previous, $profile, $bootstrap, skipped: false);
+                },
+                $this->backupPaths($profile, $previous),
+                $forcePastBackup,
             );
-        }
-
-        return $this->guard->run(
-            'env:switch',
-            fn (): EnvironmentSwitchResult => $this->performActivateProfile($profile, $current),
-            $this->switchBackupPaths(),
-            $forcePastBackup,
-        );
+        });
     }
 
-    /**
-     * @return array<int, array{profile: string, active: bool, snapshot: bool}>
-     */
+    /** @return list<array{profile: string, active: bool, snapshot: bool}> */
     public function profileStatuses(): array
     {
-        $active = $this->activeProfile();
+        return $this->guard->locked(function (): array {
+            [$active] = $this->activeState();
 
-        return array_map(
-            fn (string $profile): array => [
+            return array_map(fn (string $profile): array => [
                 'profile' => $profile,
                 'active' => $active === $profile,
-                'snapshot' => $this->snapshotExists($profile),
-            ],
-            self::PROFILES,
-        );
+                'snapshot' => $this->snapshot($profile) !== null,
+            ], self::PROFILES);
+        });
     }
 
-    /**
-     * @return array<string, string>
-     */
-    private function installBackupPaths(string $profile): array
+    /** @return array<string, string> Include absent paths so rollback can remove new files. */
+    private function backupPaths(string $profile, ?string $previous = null): array
     {
-        $paths = [];
-
-        if (File::exists($this->envPath())) {
-            $paths[$this->envPath()] = '.env';
-        }
-
-        if ($this->snapshotExists($profile)) {
-            $paths[$this->profilePath($profile)] = '.env.'.$profile;
+        $paths = [
+            $this->envPath() => '.env',
+            $this->profilePath($profile) => '.env.'.$profile,
+            $this->markerPath() => '.env.profile',
+        ];
+        if ($previous !== null) {
+            $paths[$this->profilePath($previous)] = '.env.'.$previous;
         }
 
         return $paths;
     }
 
-    /**
-     * @return array<string, string>
-     */
-    private function switchBackupPaths(): array
+    private function activateBytes(string $profile, #[\SensitiveParameter] string $bytes, bool $bootstrap): void
     {
-        if (! File::exists($this->envPath())) {
-            return [];
+        $path = $this->envPath();
+        if ((EnvironmentDocument::parse($bytes)['JWT_SECRET'] ?? '') === '') {
+            $bytes = EnvironmentDocument::replace($bytes, 'JWT_SECRET', '"'.bin2hex(random_bytes(32)).'"');
         }
-
-        return [$this->envPath() => '.env'];
-    }
-
-    /**
-     * @return array<int, string>
-     */
-    private function performInstallFromTemplate(string $profile): array
-    {
-        $templatePath = $this->templatePath($profile);
-
-        if (! File::exists($templatePath)) {
-            throw new RuntimeException('Profile template not found: '.self::TEMPLATES[$profile]);
+        EnvironmentFile::write($path, $bytes);
+        if ($bootstrap) {
+            $this->keyWriter->writeAppKey($path);
         }
-
-        File::copy($templatePath, $this->envPath());
-        $warnings = $this->generateSecrets($this->envPath());
-        $this->saveSnapshot($profile);
-        $this->setActiveProfile($profile);
-
-        return $warnings;
-    }
-
-    private function performActivateProfile(string $profile, ?string $current): EnvironmentSwitchResult
-    {
-        $savedProfile = null;
-
-        if (File::exists($this->envPath())) {
-            $savedProfile = $current ?? $this->inferProfileFromEnv() ?? 'local';
-            $this->saveSnapshot($savedProfile);
-        }
-
-        $bootstrapped = false;
-
-        if (! $this->snapshotExists($profile)) {
-            $this->bootstrapProfile($profile);
-            $bootstrapped = true;
-        } else {
-            File::copy($this->profilePath($profile), $this->envPath());
-            $this->fillEmptySecrets($this->envPath());
-            $this->saveSnapshot($profile);
-        }
-
-        $this->setActiveProfile($profile);
-
-        return new EnvironmentSwitchResult(
-            previousProfile: $savedProfile,
-            activatedProfile: $profile,
-            bootstrapped: $bootstrapped,
-            skipped: false,
-        );
-    }
-
-    private function inferProfileFromEnv(): ?string
-    {
-        if (! File::exists($this->envPath())) {
-            return null;
-        }
-
-        $contents = File::get($this->envPath());
-
-        if (! preg_match('/^APP_ENV=(.*)$/m', $contents, $matches)) {
-            return null;
-        }
-
-        $appEnv = trim($matches[1], " \t\n\r\0\x0B\"'");
-
-        return $this->isValidProfile($appEnv) ? $appEnv : null;
-    }
-
-    /**
-     * @return array<int, string>
-     */
-    private function generateSecrets(string $envPath): array
-    {
-        $warnings = [];
-
-        try {
-            $this->keyWriter->writeAppKey($envPath);
-        } catch (RuntimeException $exception) {
-            $warnings[] = 'Could not generate APP_KEY: '.$exception->getMessage();
-        }
-
-        $this->fillEmptySecrets($envPath);
-
-        return $warnings;
-    }
-
-    private function fillEmptySecrets(string $envPath): void
-    {
-        if ($this->jwtSecretIsEmpty($envPath)) {
-            $this->writeJwtSecret($envPath);
-        }
-
-        $this->keyWriter->writeBlindIndexPepperIfEmpty($envPath);
-    }
-
-    private function jwtSecretIsEmpty(string $envPath): bool
-    {
-        $contents = File::get($envPath);
-
-        if (! preg_match('/^JWT_SECRET=(.*)$/m', $contents, $matches)) {
-            return true;
-        }
-
-        return trim($matches[1], " \t\n\r\0\x0B\"'") === '';
-    }
-
-    private function writeJwtSecret(string $envPath): void
-    {
-        $secret = bin2hex(random_bytes(32));
-        $contents = File::get($envPath);
-
-        if (preg_match('/^JWT_SECRET=.*$/m', $contents)) {
-            $updated = preg_replace('/^JWT_SECRET=.*$/m', 'JWT_SECRET="'.$secret.'"', $contents);
-        } else {
-            $updated = rtrim($contents).PHP_EOL.'JWT_SECRET="'.$secret.'"'.PHP_EOL;
-        }
-
-        File::put($envPath, $updated);
+        $this->keyWriter->writeBlindIndexPepperIfEmpty($path);
+        $updated = EnvironmentFile::read($path);
+        $this->validateDocument($updated, $profile);
+        EnvironmentFile::write($this->profilePath($profile), $updated);
+        EnvironmentFile::write($this->markerPath(), $profile.PHP_EOL);
     }
 
     private function resolvePath(string $relative): string
     {
-        $root = $this->basePath ?? base_path();
-
-        return rtrim($root, '/\\').DIRECTORY_SEPARATOR.ltrim($relative, '/\\');
+        return rtrim($this->basePath ?? base_path(), '/\\').DIRECTORY_SEPARATOR.$relative;
     }
 }
